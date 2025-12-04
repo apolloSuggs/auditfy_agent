@@ -1,0 +1,9 @@
+[project]
+  subdomain = "auditfyai-pynqr5al"
+
+[agent]
+  id = "CA_FE4bFwYwEGoh"
+
+[speech]
+  stt = "assemblyai"
+  tts = "openai"
