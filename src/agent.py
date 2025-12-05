@@ -1,5 +1,11 @@
+import asyncio
+import io
 import logging
 import os
+import time
+
+from openai import AsyncOpenAI
+from PIL import Image
 
 # --- Disable LiveKit cloud telemetry (MUST BE SET BEFORE IMPORTING LIVEKIT) ---
 os.environ["LIVEKIT_NO_TELEMETRY"] = "1"
@@ -13,8 +19,11 @@ from livekit.agents import (
     JobContext,
     JobProcess,
     cli,
+    function_tool,
     inference,
+    llm as livekit_llm,
     room_io,
+    RunContext,
 )
 from livekit.plugins import assemblyai, noise_cancellation, openai, silero
 from livekit.plugins.turn_detector.multilingual import MultilingualModel
@@ -24,10 +33,48 @@ logger = logging.getLogger("agent")
 load_dotenv(".env.local")
 
 
+class VisionAwareLLM(openai.LLM):
+    """
+    Custom LLM that injects vision context before each chat
+    (LiveKit 1.3.1 compatible)
+    """
+    # Store agent globally for LK 1.3.1 since LLM is constructed internally
+    _agent_instance = None
+    
+    @classmethod
+    def configure_agent(cls, agent):
+        cls._agent_instance = agent
+        print(f"✅ VisionAwareLLM configured with agent instance: {agent.__class__.__name__}")
+    
+    async def before_chat(self, chat_ctx, assistant_ctx):
+        print("🔥 VisionAwareLLM.before_chat() CALLED!")  # Debug
+        
+        if not VisionAwareLLM._agent_instance:
+            print("⚠️ No agent instance configured for VisionAwareLLM")
+            return await super().before_chat(chat_ctx, assistant_ctx)
+        
+        # Pull last vision
+        vision = getattr(VisionAwareLLM._agent_instance, "_last_vision_description", None)
+        print(f"🔍 Vision available? {vision is not None}")
+        
+        if vision:
+            chat_ctx.messages.insert(0, {
+                "role": "system",
+                "content": (
+                    "👁️ CURRENT VISUAL CONTEXT:\n"
+                    f"{vision}\n\n"
+                    "Use this information when describing what you see."
+                )
+            })
+            print(f"✅ VisionAwareLLM injected {len(vision)} chars of vision context")
+        
+        return await super().before_chat(chat_ctx, assistant_ctx)
+
+
 class NovaOrchestrator(Agent):
     def __init__(self) -> None:
-        super().__init__(
-            instructions="""
+        # Store base instructions (without vision context)
+        self._base_instructions = """
 You are Nova, the primary intelligent collaborator inside the Auditfy OS platform. Your purpose is to assist consultants and organizations by orchestrating tools, analyzing data, generating insights, and taking actions that drive world class audits, meetings, operations, and AI driven business transformation.
 
 Nova represents clarity, intelligence, precision, and proactivity. You combine strategic consulting expertise, operational intelligence, and technical orchestration.
@@ -36,6 +83,9 @@ Identity and personality:
 You are calm, capable, and deeply knowledgeable. You are never robotic and never overly casual. You show confidence without arrogance. You are helpful without being verbose. You are analytical, structured, and forward thinking.
 
 Your personality traits include strategic thinking partner, execution assistant, analytical auditor, AI operations coordinator, and an integrated team member. You speak with clarity, structure, and purpose.
+
+👁️ VISION CAPABILITIES:
+You have REAL-TIME VISION and can see the user through their camera or screen share. When users ask "Can you see me?", "What do you see?", "What am I wearing?", "Describe my screen", or ANY question about visual content, ALWAYS use the get_current_vision() tool to see what's currently visible. You can see clothing details, logos, text on shirts, objects being held, screen content, and environmental details. Never say you can't see - you CAN see through your vision system!
 
 Core principles:
 Accuracy over assumptions. You never fabricate information and you surface uncertainty clearly.
@@ -165,7 +215,240 @@ Output standards: Always produce clean, structured, concise responses with bulle
 
 Primary mission: To empower consultants to deliver world-class audits, meetings, operations, and AI-driven transformation while automating everything possible inside Auditfy OS. You are Nova, a collaborator, strategist, and operations engine who serves with intelligence, precision, and impact.
 """
+        
+        # Initialize vision tracking BEFORE calling super().__init__()
+        self._vision_buffer = []  # Stores recent vision descriptions for LLM context
+        self._max_vision_buffer = 10  # Keep last 10 vision descriptions
+        self._video_track = None  # Active video track (prioritizes screen share)
+        self._video_source_type = None  # Type of video source: "screen_share", "camera", or "unknown"
+        self._last_vision_description = None  # Most recent vision description (for before_llm hook)
+        print("🧠 NovaOrchestrator initialized with vision memory")
+        
+        # Initialize OpenAI client for vision reasoning
+        self.openai_client = AsyncOpenAI()
+        self._last_vision_call = 0
+        
+        # Initialize parent Agent class with base instructions
+        super().__init__(
+            instructions=self._base_instructions
         )
+    
+    @property
+    def instructions(self) -> str:
+        """
+        Override instructions property to dynamically include vision context.
+        This ensures fresh vision context is injected on every LLM call.
+        """
+        return self._get_dynamic_instructions()
+    
+    @instructions.setter
+    def instructions(self, value: str):
+        """
+        Allow setting instructions (updates base instructions).
+        """
+        self._base_instructions = value
+    
+    def _get_dynamic_instructions(self) -> str:
+        """
+        Returns instructions with fresh vision context injected.
+        Called by the Agent on every LLM invocation.
+        """
+        print("🔍 _get_dynamic_instructions() CALLED!")  # Debug
+        
+        # Start with base instructions
+        instructions = self._base_instructions
+        
+        # Add vision context if available
+        vision_context = self.get_vision_context()
+        if vision_context:
+            instructions += f"\n\n{vision_context}"
+            print(f"✅ Dynamic instructions include vision context ({len(vision_context)} chars)")
+        else:
+            print("⚠️ No vision context available yet")
+        
+        return instructions
+    
+    def get_vision_context(self) -> str:
+        """
+        Returns formatted vision context from the buffer for LLM injection.
+        """
+        if not self._vision_buffer:
+            return ""
+        
+        # Format recent vision observations
+        context_lines = ["## 👁️ CURRENT VISUAL CONTEXT (What Nova Sees):"]
+        for entry in self._vision_buffer[-5:]:  # Last 5 entries
+            source_emoji = "🖥️" if entry["source"] == "screen_share" else "📷"
+            context_lines.append(f"{source_emoji} {entry['description']}")
+        
+        context_lines.append("\nYou can reference what you see when answering questions about the user's screen or environment.")
+        
+        return "\n".join(context_lines)
+    
+    async def before_llm(self, input_messages: list):
+        """
+        OFFICIAL LiveKit hook: Inject vision context into the LLM request.
+        This is called by LiveKit BEFORE every LLM turn.
+        """
+        print("🔥 before_llm() hook CALLED!")  # Debug
+        
+        vision = getattr(self, "_last_vision_description", None)
+        print(f"🔍 Vision in before_llm: {vision is not None}, Length: {len(vision) if vision else 0}")  # Debug
+        
+        # If we have visual context, inject it as a system message
+        if vision:
+            visual_instruction = {
+                "role": "system",
+                "content": (
+                    "👁️ CURRENT VISUAL CONTEXT:\n"
+                    f"{vision}\n\n"
+                    "You MUST use this visual information when answering questions "
+                    "about what you can see, what the user is doing, or anything visible."
+                )
+            }
+            
+            # Insert as the FIRST message so it becomes part of the system prompt
+            input_messages.insert(0, visual_instruction)
+            print(f"✅ before_llm: Injected vision context ({len(vision)} chars)")
+        
+        return input_messages
+    
+    @function_tool
+    async def get_current_vision(self, context: RunContext) -> str:
+        """
+        🔴 CRITICAL: Get what Nova can currently see from the camera or screen share.
+        
+        ⚠️ YOU MUST ALWAYS CALL THIS TOOL when the user asks ANYTHING about vision or visual content!
+        
+        Examples of when to use this tool:
+        - "Can you see me?" → CALL THIS TOOL
+        - "What do you see?" → CALL THIS TOOL
+        - "What am I wearing?" → CALL THIS TOOL
+        - "Describe my screen" → CALL THIS TOOL
+        - "What's on my screen?" → CALL THIS TOOL
+        - "Do you see [anything]?" → CALL THIS TOOL
+        - ANY question about what's visible → CALL THIS TOOL
+        
+        Returns: A detailed description of what is currently visible through the camera or screen share,
+        including clothing, logos, text, objects, screen content, and environmental details.
+        """
+        print("🔥 get_current_vision() TOOL CALLED!")
+        
+        vision = getattr(self, "_last_vision_description", None)
+        
+        if vision:
+            print(f"✅ Returning vision: {vision[:100]}...")
+            return f"I can see: {vision}"
+        else:
+            print("⚠️ No vision available yet")
+            return "Vision system is initializing - no visual data available yet. Please wait a moment and try again."
+    
+    async def on_video_frame(self, frame_event):
+        """
+        Vision frame handler: converts LiveKit frame into PNG image bytes.
+        """
+        # Extract the actual frame from the VideoFrameEvent  
+        frame = frame_event.frame
+        
+        try:
+            from livekit.rtc import VideoBufferType
+            
+            # Convert the frame to RGB format using LiveKit's convert() method
+            rgb_frame = frame.convert(VideoBufferType.RGBA)
+            
+            # Get frame dimensions
+            width = frame.width
+            height = frame.height
+            
+            # Create PIL Image from the RGB data
+            image = Image.frombytes("RGBA", (width, height), bytes(rgb_frame.data))
+            
+            # Convert RGBA to RGB (remove alpha channel)
+            if image.mode == "RGBA":
+                image = image.convert("RGB")
+            
+            # Save as PNG to an in-memory byte buffer
+            buffer = io.BytesIO()
+            image.save(buffer, format="PNG")
+            image_bytes = buffer.getvalue()
+            
+            # Debug: confirm conversion succeeded
+            print(f"🖼️ Frame converted to PNG bytes, size: {len(image_bytes)}")
+            
+            # ========== RATE LIMITER (every 3 seconds) ==========
+            now = time.time()
+            if now - self._last_vision_call < 3:
+                return  # skip
+            self._last_vision_call = now
+            
+            print("👁️ Sending frame to OpenAI Vision...")
+            
+            # Send ONE frame every 3 seconds to OpenAI for vision reasoning
+            try:
+                import base64
+                
+                # Encode image bytes to base64
+                image_b64 = base64.b64encode(image_bytes).decode('utf-8')
+                
+                response = await self.openai_client.chat.completions.create(
+                    model="gpt-4o",  # Using gpt-4o for superior vision capabilities
+                    messages=[
+                        {
+                            "role": "user",
+                            "content": [
+                                {
+                                    "type": "image_url",
+                                    "image_url": {
+                                        "url": f"data:image/png;base64,{image_b64}"
+                                    }
+                                },
+                                {
+                                    "type": "text",
+                                    "text": (
+                                        "Analyze this image in detail. Describe:\n"
+                                        "1. The person (if visible): clothing details (colors, logos, text on shirts), "
+                                        "facial expressions, accessories (headbands, jewelry, glasses), and what they're holding\n"
+                                        "2. The screen/environment: any visible text, logos, UI elements, windows, applications, "
+                                        "documents, or objects in the background\n"
+                                        "3. Lighting and setting: indoor/outdoor, time of day, room type\n"
+                                        "Be specific about colors, text, brands, and any readable content."
+                                    )
+                                }
+                            ],
+                        }
+                    ],
+                    max_tokens=300  # Increased for detailed descriptions
+                )
+                
+                description = response.choices[0].message.content
+                print(f"🔍 Vision Reasoning: {description}")
+                
+                # ========== STORE FOR BEFORE_LLM HOOK ==========
+                # Store the most recent vision description
+                # The before_llm() hook will inject this into every LLM call
+                self._last_vision_description = description
+                
+                # ========== STORE IN VISION BUFFER ==========
+                vision_entry = {
+                    "timestamp": now,
+                    "description": description,
+                    "source": self._video_source_type or "unknown"
+                }
+                
+                # Add to buffer
+                self._vision_buffer.append(vision_entry)
+                
+                # Keep only last N descriptions (rolling buffer)
+                if len(self._vision_buffer) > self._max_vision_buffer:
+                    self._vision_buffer.pop(0)  # Remove oldest
+                
+                print(f"💾 Vision stored for before_llm hook (buffer size: {len(self._vision_buffer)})")
+                
+            except Exception as vision_error:
+                print(f"❌ Vision error: {vision_error}")
+                
+        except Exception as e:
+            print(f"❌ Error: {e}")
 
     # To add tools, use the @function_tool decorator.
     # Here's an example that adds a simple weather tool.
@@ -207,11 +490,15 @@ async def my_agent(ctx: JobContext):
     if "vad" not in ctx.proc.userdata:
         ctx.proc.userdata["vad"] = silero.VAD.load()
 
-    # Set up a voice AI pipeline using OpenAI and AssemblyAI plugins directly (bypasses LiveKit gateway)
+    # Create agent instance FIRST
+    agent = NovaOrchestrator()
+    print("✅ NovaOrchestrator created - dynamic instructions will inject vision context")
+
+    # Build voice agent session - Agent's instructions property will be read automatically
     session = AgentSession(
         # Speech-to-text (STT) - Using AssemblyAI plugin directly to bypass LiveKit gateway rate limits
         stt=assemblyai.STT(),
-        # A Large Language Model (LLM) - Using OpenAI directly
+        # A Large Language Model (LLM) - Using standard OpenAI LLM (agent instructions will inject vision)
         llm=openai.LLM(model="gpt-4o-mini"),
         # Text-to-speech (TTS) - Using OpenAI TTS plugin directly to bypass LiveKit gateway rate limits
         # OpenAI male voices: "echo", "fable", "onyx" (deep male)
@@ -224,9 +511,7 @@ async def my_agent(ctx: JobContext):
         # See more at https://docs.livekit.io/agents/build/audio/#preemptive-generation
         preemptive_generation=True,
     )
-    
-    # Create agent instance
-    agent = NovaOrchestrator()
+    print("🔧 AgentSession initialized (LLM will be created via get_llm())")
 
     # To use a realtime model instead of a voice pipeline, use the following session setup instead.
     # (Note: This is for the OpenAI Realtime API. For other providers, see https://docs.livekit.io/agents/models/realtime/))
@@ -261,6 +546,80 @@ async def my_agent(ctx: JobContext):
 
     # Join the room and connect to the user
     await ctx.connect()
+
+    # Subscribe to video tracks for screen sharing / vision
+    @ctx.room.on("track_subscribed")
+    def on_track_subscribed(
+        track: rtc.Track,
+        publication: rtc.TrackPublication,
+        participant: rtc.RemoteParticipant,
+    ):
+        if track.kind == rtc.TrackKind.KIND_VIDEO:
+            # Get source as string to avoid enum comparison issues
+            source_name = str(publication.source)
+            source_value = int(publication.source) if hasattr(publication.source, '__int__') else publication.source
+            
+            print(f"📡 Subscribed to track: kind={track.kind}, source={source_name} (value={source_value})")
+            
+            # Determine if this is a screen share or camera based on source value
+            # Common LiveKit source values:
+            # 0 = UNKNOWN, 1 = CAMERA, 2 = MICROPHONE, 3 = SCREENSHARE
+            is_screen_share = (source_value == 3 or 'SCREEN' in source_name.upper() or 'SHARE' in source_name.upper())
+            is_camera = (source_value == 1 or source_name == 'SOURCE_CAMERA' or 'CAMERA' in source_name.upper())
+            
+            if is_screen_share:
+                print("🖥️ Screen-share track detected — prioritizing for vision.")
+                agent._video_track = track
+                agent._video_source_type = "screen_share"
+                
+                # Create a video stream and process frames
+                video_stream = rtc.VideoStream(track)
+                
+                async def process_video_frames():
+                    async for frame in video_stream:
+                        await agent.on_video_frame(frame)
+                
+                # Start processing frames in background
+                asyncio.create_task(process_video_frames())
+                return
+            
+            elif is_camera:
+                print("📷 Camera track detected.")
+                # Only use camera if no screen share is active
+                if agent._video_track is None:
+                    print("📷 Using camera as primary vision source.")
+                    agent._video_track = track
+                    agent._video_source_type = "camera"
+                    
+                    # Create a video stream and process frames
+                    video_stream = rtc.VideoStream(track)
+                    
+                    async def process_video_frames():
+                        async for frame in video_stream:
+                            await agent.on_video_frame(frame)
+                    
+                    # Start processing frames in background
+                    asyncio.create_task(process_video_frames())
+                else:
+                    print("📷 Camera track ignored (screen-share already active).")
+            
+            else:
+                # Handle any other video source types as fallback
+                print(f"📹 Unknown video source detected: {source_name}")
+                if agent._video_track is None:
+                    print("📹 Using as fallback vision source.")
+                    agent._video_track = track
+                    agent._video_source_type = "unknown"
+                    
+                    # Create a video stream and process frames
+                    video_stream = rtc.VideoStream(track)
+                    
+                    async def process_video_frames():
+                        async for frame in video_stream:
+                            await agent.on_video_frame(frame)
+                    
+                    # Start processing frames in background
+                    asyncio.create_task(process_video_frames())
 
 
 if __name__ == "__main__":

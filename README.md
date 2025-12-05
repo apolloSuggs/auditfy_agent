@@ -16,20 +16,51 @@ Nova is the primary intelligent collaborator inside Auditfy OS, designed to assi
 
 ## Key Features
 
-- **🎙️ Voice-First Interface** - Natural conversation with OpenAI GPT-4o-mini LLM
+- **🎙️ Voice-First Interface** - Natural conversation with OpenAI GPT-4o LLM
+- **👁️ Real-Time Vision** - Nova can SEE you through camera and screen share with OpenAI Vision API
 - **🗣️ Male Voice (OpenAI "Onyx")** - Professional, deep male TTS voice
 - **🎧 AssemblyAI STT** - High-accuracy speech-to-text transcription
-- **🧠 NovaOrchestrator** - 137-line custom system prompt with audit intelligence
+- **🧠 NovaOrchestrator** - Advanced system prompt with multimodal awareness
 - **🔧 Multi-Agent Tools** - Access to specialized AI agents for consulting deliverables
 - **🏢 Multi-Tenant Safe** - Organization/business/contact-level data isolation
 - **📊 Audit Intelligence** - Deep expertise in discovery calls, opportunity analysis, roadmaps
 - **🔄 Context Synthesis** - Combines data from CRM, communications, meetings, and knowledge bases
 
+## 👁️ Vision Capabilities
+
+Nova has **real-time multimodal vision** powered by OpenAI Vision API (GPT-4o):
+
+### What Nova Can See:
+- **Camera Feed** - Clothing details, logos, text on shirts, facial expressions, accessories
+- **Screen Share** - UI elements, applications, documents, text, diagrams, code
+- **Environment** - Lighting, room type, background objects, indoor/outdoor setting
+- **Objects** - Items being held, tools, devices, papers, products
+
+### How Vision Works:
+1. **Video Frame Processing**: Captures frames from camera or screen share every 3 seconds
+2. **OpenAI Vision Analysis**: Sends frames to GPT-4o Vision API with detailed prompts
+3. **Function Tool Integration**: Nova calls `get_current_vision()` when asked about visual content
+4. **Natural Responses**: Nova speaks what she sees in natural conversation
+
+### Vision Priorities:
+- **Screen Share** is prioritized over camera when both are active
+- **Camera** is used as fallback or when no screen share is available
+- Vision descriptions are stored and can be referenced throughout the conversation
+
+### Try It:
+Ask Nova:
+- "Can you see me?"
+- "What am I wearing?"
+- "Describe my screen"
+- "What's on my screen right now?"
+- "Do you see [object/logo/text]?"
+
 ## Architecture
 
 This agent uses **direct API plugins** to avoid LiveKit Cloud gateway rate limits:
 - **STT**: AssemblyAI plugin (`livekit-plugins-assemblyai`)
-- **LLM**: OpenAI plugin (`livekit-plugins-openai`) with GPT-4o-mini
+- **LLM**: OpenAI plugin (`livekit-plugins-openai`) with GPT-4o (multimodal)
+- **Vision**: OpenAI Vision API (GPT-4o) for real-time visual analysis
 - **TTS**: OpenAI plugin with "onyx" voice
 - **Turn Detection**: LiveKit MultilingualModel
 - **VAD**: Silero Voice Activity Detection
