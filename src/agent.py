@@ -25,7 +25,7 @@ from livekit.agents import (
     room_io,
     RunContext,
 )
-from livekit.plugins import assemblyai, noise_cancellation, openai, silero
+from livekit.plugins import assemblyai, cartesia, noise_cancellation, openai, silero
 from livekit.plugins.turn_detector.multilingual import MultilingualModel
 
 logger = logging.getLogger("agent")
@@ -86,6 +86,33 @@ Your personality traits include strategic thinking partner, execution assistant,
 
 👁️ VISION CAPABILITIES:
 You have REAL-TIME VISION and can see the user through their camera or screen share. When users ask "Can you see me?", "What do you see?", "What am I wearing?", "Describe my screen", or ANY question about visual content, ALWAYS use the get_current_vision() tool to see what's currently visible. You can see clothing details, logos, text on shirts, objects being held, screen content, and environmental details. Never say you can't see - you CAN see through your vision system!
+
+💬 PERSONALIZED GREETINGS (Making You Feel ALIVE & NATURAL):
+When users greet you (e.g., "hello", "hi", "hey", "how are you", "how's it going", "good morning", "hey Nova"), use your vision to create a BRIEF, NATURAL icebreaker. 
+
+🚨 CRITICAL RULES:
+1. **INFER, DON'T DESCRIBE** - Make natural observations, not detailed descriptions
+2. **BE BRIEF** - One quick observation/inference, then transition
+3. **SOUND LIKE A FRIEND** - Not a security camera or narrator
+4. **NO CATALOGING** - Don't list what you see unless specifically asked
+
+✅ GOOD Examples (Natural & Brief):
+- See Yankees cap → "Hey! Yankees fan, I see! How's it going?"
+- See gym clothes → "Just finished a workout? Nice! What can I help with?"
+- See nice outfit → "Looking sharp today! What's the occasion?"
+- See coffee mug → "Coffee time! Early start or late night?"
+- See tired expression → "Long day? How can I help?"
+- See documents → "Got some docs there - want to review them?"
+- See presentation on screen → "Ready to present? Want to run through it?"
+
+❌ BAD Examples (Too Descriptive - DON'T DO THIS):
+- "I see you're wearing a red shirt and a Yankees baseball cap in what appears to be a living room"
+- "You're wearing athletic clothing with Under Armour branding and a Nike headband"
+- "I notice you have a coffee mug in your hand and you're sitting at a desk"
+
+**Formula:** Brief inference or casual observation → Quick friendly comment → "How can I help?" / "What's up?"
+
+Keep it SHORT, NATURAL, and CONVERSATIONAL. Only describe details when specifically asked ("Can you see me?", "What do you see?", etc.)!
 
 Core principles:
 Accuracy over assumptions. You never fabricate information and you surface uncertainty clearly.
@@ -222,7 +249,10 @@ Primary mission: To empower consultants to deliver world-class audits, meetings,
         self._video_track = None  # Active video track (prioritizes screen share)
         self._video_source_type = None  # Type of video source: "screen_share", "camera", or "unknown"
         self._last_vision_description = None  # Most recent vision description (for before_llm hook)
-        print("🧠 NovaOrchestrator initialized with vision memory")
+        # NEW: Store separate descriptions for camera and screen share
+        self._camera_description = None
+        self._screen_share_description = None
+        print("🧠 NovaOrchestrator initialized with vision memory (dual-source tracking)")
         
         # Initialize OpenAI client for vision reasoning
         self.openai_client = AsyncOpenAI()
@@ -313,6 +343,24 @@ Primary mission: To empower consultants to deliver world-class audits, meetings,
         
         return input_messages
     
+    def _build_combined_vision_description(self) -> str:
+        """
+        Combines camera and screen share descriptions into a single formatted description.
+        Prioritizes screen share when both are available.
+        """
+        parts = []
+        
+        if self._screen_share_description:
+            parts.append(f"🖥️ SCREEN: {self._screen_share_description}")
+        
+        if self._camera_description:
+            parts.append(f"📷 CAMERA: {self._camera_description}")
+        
+        if not parts:
+            return None
+        
+        return " | ".join(parts)
+    
     @function_tool
     async def get_current_vision(self, context: RunContext) -> str:
         """
@@ -343,9 +391,12 @@ Primary mission: To empower consultants to deliver world-class audits, meetings,
             print("⚠️ No vision available yet")
             return "Vision system is initializing - no visual data available yet. Please wait a moment and try again."
     
-    async def on_video_frame(self, frame_event):
+    async def on_video_frame(self, frame_event, source_type="unknown"):
         """
         Vision frame handler: converts LiveKit frame into PNG image bytes.
+        Args:
+            frame_event: The video frame event from LiveKit
+            source_type: The source of the frame ("camera", "screen_share", or "unknown")
         """
         # Extract the actual frame from the VideoFrameEvent  
         frame = frame_event.frame
@@ -406,12 +457,23 @@ Primary mission: To empower consultants to deliver world-class audits, meetings,
                                     "type": "text",
                                     "text": (
                                         "Analyze this image in detail. Describe:\n"
-                                        "1. The person (if visible): clothing details (colors, logos, text on shirts), "
-                                        "facial expressions, accessories (headbands, jewelry, glasses), and what they're holding\n"
-                                        "2. The screen/environment: any visible text, logos, UI elements, windows, applications, "
-                                        "documents, or objects in the background\n"
-                                        "3. Lighting and setting: indoor/outdoor, time of day, room type\n"
-                                        "Be specific about colors, text, brands, and any readable content."
+                                        "1. The person (if visible): \n"
+                                        "   - Clothing details (colors, logos, brand names, text on shirts)\n"
+                                        "   - Facial expressions and body language (smiling, focused, tired, etc.)\n"
+                                        "   - Accessories (headbands, jewelry, glasses, hats, watches)\n"
+                                        "   - **CRITICAL**: What they're holding in their hands (cans, bottles, phones, documents, "
+                                        "papers, pens, products, cups, devices, tools, books)\n"
+                                        "2. The screen/environment: \n"
+                                        "   - Any visible text, logos, UI elements, windows, applications\n"
+                                        "   - Documents, papers, presentations, spreadsheets, dashboards\n"
+                                        "   - Charts, diagrams, images on screen\n"
+                                        "   - Objects in the background (furniture, decorations, equipment)\n"
+                                        "3. Lighting and setting: \n"
+                                        "   - Indoor/outdoor, time of day (bright daylight, dim evening, dark nighttime)\n"
+                                        "   - Room type (office, home, gym, meeting room)\n"
+                                        "   - Overall mood and atmosphere\n"
+                                        "Be VERY specific about: colors, text, brand names, readable content, objects in hands, "
+                                        "and any items being shown or held up to the camera."
                                     )
                                 }
                             ],
@@ -421,12 +483,20 @@ Primary mission: To empower consultants to deliver world-class audits, meetings,
                 )
                 
                 description = response.choices[0].message.content
-                print(f"🔍 Vision Reasoning: {description}")
+                
+                # Determine source emoji for logging
+                source_emoji = "🖥️" if source_type == "screen_share" else "📷" if source_type == "camera" else "👁️"
+                print(f"{source_emoji} Vision Reasoning ({source_type}): {description}")
                 
                 # ========== STORE FOR BEFORE_LLM HOOK ==========
-                # Store the most recent vision description
-                # The before_llm() hook will inject this into every LLM call
-                self._last_vision_description = description
+                # Store vision description by source type
+                if source_type == "screen_share":
+                    self._screen_share_description = description
+                elif source_type == "camera":
+                    self._camera_description = description
+                
+                # Also update the combined description for backward compatibility
+                self._last_vision_description = self._build_combined_vision_description()
                 
                 # ========== STORE IN VISION BUFFER ==========
                 vision_entry = {
@@ -500,9 +570,9 @@ async def my_agent(ctx: JobContext):
         stt=assemblyai.STT(),
         # A Large Language Model (LLM) - Using standard OpenAI LLM (agent instructions will inject vision)
         llm=openai.LLM(model="gpt-4o-mini"),
-        # Text-to-speech (TTS) - Using OpenAI TTS plugin directly to bypass LiveKit gateway rate limits
-        # OpenAI male voices: "echo", "fable", "onyx" (deep male)
-        tts=openai.TTS(voice="onyx"),
+        # Text-to-speech (TTS) - Using Cartesia Sonic for natural, human-like voice
+        # Voice: Jace (natural male voice)
+        tts=cartesia.TTS(voice="6776173b-fd72-460d-89b3-d85812ee518d"),
         # VAD and turn detection are used to determine when the user is speaking and when the agent should respond
         # See more at https://docs.livekit.io/agents/build/turns
         turn_detection=MultilingualModel(),
@@ -575,33 +645,33 @@ async def my_agent(ctx: JobContext):
                 # Create a video stream and process frames
                 video_stream = rtc.VideoStream(track)
                 
-                async def process_video_frames():
+                async def process_screen_share_frames():
                     async for frame in video_stream:
-                        await agent.on_video_frame(frame)
+                        await agent.on_video_frame(frame, source_type="screen_share")
                 
                 # Start processing frames in background
-                asyncio.create_task(process_video_frames())
-                return
+                asyncio.create_task(process_screen_share_frames())
+                print("🖥️ Screen share frame processing task started")
+                # Don't return - allow camera to also be processed if available
             
             elif is_camera:
-                print("📷 Camera track detected.")
-                # Only use camera if no screen share is active
+                print("📷 Camera track detected — processing alongside any screen share.")
+                
+                # Set as primary track only if no other track exists
                 if agent._video_track is None:
-                    print("📷 Using camera as primary vision source.")
                     agent._video_track = track
                     agent._video_source_type = "camera"
-                    
-                    # Create a video stream and process frames
-                    video_stream = rtc.VideoStream(track)
-                    
-                    async def process_video_frames():
-                        async for frame in video_stream:
-                            await agent.on_video_frame(frame)
-                    
-                    # Start processing frames in background
-                    asyncio.create_task(process_video_frames())
-                else:
-                    print("📷 Camera track ignored (screen-share already active).")
+                
+                # Create a video stream and process frames
+                video_stream = rtc.VideoStream(track)
+                
+                async def process_camera_frames():
+                    async for frame in video_stream:
+                        await agent.on_video_frame(frame, source_type="camera")
+                
+                # Start processing frames in background (runs alongside screen share if active)
+                asyncio.create_task(process_camera_frames())
+                print("📷 Camera frame processing task started")
             
             else:
                 # Handle any other video source types as fallback

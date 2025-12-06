@@ -7,3 +7,8 @@
 [speech]
   stt = "assemblyai"
   tts = "openai"
+
+[vision]
+  provider = "openai"
+  model = "gpt-4.1"
+

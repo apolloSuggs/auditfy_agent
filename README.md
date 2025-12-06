@@ -61,7 +61,7 @@ This agent uses **direct API plugins** to avoid LiveKit Cloud gateway rate limit
 - **STT**: AssemblyAI plugin (`livekit-plugins-assemblyai`)
 - **LLM**: OpenAI plugin (`livekit-plugins-openai`) with GPT-4o (multimodal)
 - **Vision**: OpenAI Vision API (GPT-4o) for real-time visual analysis
-- **TTS**: OpenAI plugin with "onyx" voice
+- **TTS**: Cartesia plugin (`livekit-plugins-cartesia`) with "Jace" voice for natural, human-like speech
 - **Turn Detection**: LiveKit MultilingualModel
 - **VAD**: Silero Voice Activity Detection
 - **Noise Cancellation**: LiveKit BVC (Background Voice Cancellation)
@@ -132,11 +132,14 @@ LIVEKIT_URL=wss://your-project.livekit.cloud
 LIVEKIT_API_KEY=your-api-key
 LIVEKIT_API_SECRET=your-api-secret
 
-# OpenAI (for LLM and TTS)
+# OpenAI (for LLM and Vision)
 OPENAI_API_KEY=sk-your-openai-key
 
 # AssemblyAI (for STT)
 ASSEMBLYAI_API_KEY=your-assemblyai-key
+
+# Cartesia (for TTS - natural voice)
+CARTESIA_API_KEY=your-cartesia-api-key
 ```
 
 You can load the LiveKit environment automatically using the [LiveKit CLI](https://docs.livekit.io/home/cli/cli-setup):
@@ -146,7 +149,7 @@ lk cloud auth
 lk app env -w -d .env.local
 ```
 
-**Note**: This project requires **OpenAI** and **AssemblyAI** API keys to bypass LiveKit Cloud gateway rate limits and ensure reliable performance.
+**Note**: This project requires **OpenAI**, **AssemblyAI**, and **Cartesia** API keys to bypass LiveKit Cloud gateway rate limits and ensure reliable, natural-sounding voice performance.
 
 ## Run the agent
 
